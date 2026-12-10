@@ -210,14 +210,14 @@ impl AssetServer {
         }
         fn failed_sender<A: Asset>(
             world: &mut World,
-            index: AssetIndex,
+            id: UntypedAssetId,
             path: AssetPath<'static>,
             error: AssetLoadError,
         ) {
             world
                 .resource_mut::<Messages<AssetLoadFailedEvent<A>>>()
                 .write(AssetLoadFailedEvent {
-                    id: index.into(),
+                    id: id.typed_unchecked(),
                     path,
                     error,
                 });
@@ -377,7 +377,13 @@ impl AssetServer {
         {
             // Log whatever we get, and then return a default handle.
             error!("{err}");
-            return UntypedHandle::default_for_type(type_id);
+            let handle = UntypedHandle::default_for_type(type_id);
+            self.send_asset_event(InternalAssetEvent::FailedToStart {
+                id: handle.id(),
+                path,
+                error: err,
+            });
+            return handle;
         }
 
         let mut infos = self.write_infos();
@@ -450,7 +456,13 @@ impl AssetServer {
         {
             // Log whatever we get, and then return a default handle.
             error!("{err}");
-            return Handle::default();
+            let handle = Handle::<LoadedUntypedAsset>::default();
+            self.send_asset_event(InternalAssetEvent::FailedToStart {
+                id: handle.id().untyped(),
+                path,
+                error: err,
+            });
+            return handle;
         }
 
         let untyped_source = AssetSourceId::Name(match path.source() {
@@ -1938,7 +1950,18 @@ pub fn handle_internal_asset_events(world: &mut World) {
                         .dependency_failed_event_sender
                         .get(&index.type_id)
                         .expect("Asset failed event sender should exist");
-                    sender(world, index.index, path, error);
+                    sender(world, index.into(), path, error);
+                }
+                InternalAssetEvent::FailedToStart { id, path, error } => {
+                    untyped_failures.push(UntypedAssetLoadFailedEvent {
+                        id,
+                        path: path.clone(),
+                        error: error.clone(),
+                    });
+
+                    if let Some(sender) = infos.dependency_failed_event_sender.get(&id.type_id()) {
+                        sender(world, id, path, error);
+                    }
                 }
             }
         }
@@ -2110,6 +2133,11 @@ pub(crate) enum InternalAssetEvent {
     },
     Failed {
         index: ErasedAssetIndex,
+        path: AssetPath<'static>,
+        error: AssetLoadError,
+    },
+    FailedToStart {
+        id: UntypedAssetId,
         path: AssetPath<'static>,
         error: AssetLoadError,
     },
