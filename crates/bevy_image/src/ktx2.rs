@@ -147,6 +147,13 @@ pub fn ktx2_buffer_to_image(
                     let mut rgba = vec![255u8; width as usize * height as usize * 4];
                     for (level, level_data) in levels.iter().enumerate() {
                         let n_pixels = (width as usize >> level).max(1) * (height as usize >> level).max(1);
+                        let level_bytes = n_pixels * 3 * layer_count as usize * face_count as usize;
+                        if level_data.len() < level_bytes {
+                            return Err(TextureError::InvalidData(format!(
+                                "KTX2 mip level {level} has {} bytes, expected at least {level_bytes}",
+                                level_data.len(),
+                            )));
+                        }
 
                         let mut offset = 0;
                         for _layer in 0..layer_count {
@@ -204,9 +211,16 @@ pub fn ktx2_buffer_to_image(
                                     original_width: level_width,
                                     original_height: level_height,
                                 };
+                                let end = offset + level_bytes;
+                                let Some(level_slice) = level_data.get(offset..end) else {
+                                    return Err(TextureError::InvalidData(format!(
+                                        "KTX2 mip level {level} has {} bytes, expected at least {end}",
+                                        level_data.len(),
+                                    )));
+                                };
                                 transcoder
                                     .transcode_slice(
-                                        &level_data[offset..(offset + level_bytes)],
+                                        level_slice,
                                         slice_parameters,
                                         DecodeFlags::HIGH_QUALITY,
                                         transcode_block_format,
@@ -1556,9 +1570,93 @@ pub fn ktx2_format_to_texture_format(
 
 #[cfg(test)]
 mod tests {
-    use crate::CompressedImageFormats;
+    use ktx2::{Format, Header, Index, LevelIndex};
+
+    use crate::{CompressedImageFormats, TextureError};
 
     use super::ktx2_buffer_to_image;
+
+    fn single_level_ktx2(
+        format: Option<Format>,
+        dfd_blocks: &[u8],
+        size: u32,
+        level_data: &[u8],
+    ) -> Vec<u8> {
+        let dfd_byte_offset = (Header::LENGTH + LevelIndex::LENGTH) as u32;
+        let dfd_byte_length = 4 + dfd_blocks.len() as u32;
+        let level_byte_offset = (dfd_byte_offset + dfd_byte_length) as u64;
+        let header = Header {
+            format,
+            type_size: 1,
+            pixel_width: size,
+            pixel_height: size,
+            pixel_depth: 0,
+            layer_count: 0,
+            face_count: 1,
+            level_count: 1,
+            supercompression_scheme: None,
+            index: Index {
+                dfd_byte_offset,
+                dfd_byte_length,
+                kvd_byte_offset: 0,
+                kvd_byte_length: 0,
+                sgd_byte_offset: 0,
+                sgd_byte_length: 0,
+            },
+        };
+        let level_index = LevelIndex {
+            byte_offset: level_byte_offset,
+            byte_length: level_data.len() as u64,
+            uncompressed_byte_length: level_data.len() as u64,
+        };
+
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&header.as_bytes());
+        buffer.extend_from_slice(&level_index.as_bytes());
+        buffer.extend_from_slice(&dfd_byte_length.to_le_bytes());
+        buffer.extend_from_slice(dfd_blocks);
+        buffer.extend_from_slice(level_data);
+        buffer
+    }
+
+    #[test]
+    fn rgb8_level_shorter_than_image_is_an_error() {
+        let buffer = single_level_ktx2(Some(Format::R8G8B8_UNORM), &[], 4, &[0; 12]);
+        let result = ktx2_buffer_to_image(&buffer, CompressedImageFormats::NONE, false);
+        assert!(matches!(result, Err(TextureError::InvalidData(_))));
+    }
+
+    #[cfg(feature = "basis-universal")]
+    #[test]
+    fn uastc_level_shorter_than_image_is_an_error() {
+        use core::num::NonZeroU8;
+        use ktx2::{
+            dfd::{Basic, Block, ChannelTypeQualifiers, DataFormatFlags, SampleInformation},
+            ColorModel, ColorPrimaries, TransferFunction,
+        };
+
+        let dfd = Block::Basic(Basic {
+            color_model: Some(ColorModel::UASTC),
+            color_primaries: Some(ColorPrimaries::BT709),
+            transfer_function: Some(TransferFunction::Linear),
+            flags: DataFormatFlags::STRAIGHT_ALPHA,
+            texel_block_dimensions: [4, 4, 1, 1].map(|d| NonZeroU8::new(d).unwrap()),
+            bytes_planes: [16, 0, 0, 0, 0, 0, 0, 0],
+            sample_information: vec![SampleInformation {
+                bit_offset: 0,
+                bit_length: NonZeroU8::new(128).unwrap(),
+                channel_type: 3,
+                channel_type_qualifiers: ChannelTypeQualifiers::empty(),
+                sample_positions: [0; 4],
+                lower: 0,
+                upper: u32::MAX,
+            }],
+        })
+        .to_vec();
+        let buffer = single_level_ktx2(None, &dfd, 8, &[0; 16]);
+        let result = ktx2_buffer_to_image(&buffer, CompressedImageFormats::BC, false);
+        assert!(matches!(result, Err(TextureError::InvalidData(_))));
+    }
 
     #[test]
     fn test_ktx_levels() {
